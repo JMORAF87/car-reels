@@ -165,5 +165,5 @@ Contact JM Multiservices LLC to request access or schedule a demo.
 
 **Product:** Car Reels Creator
 **Owner:** JM Multiservices LLC
-**Contact:** [SUPPORT EMAIL]
+**Contact:** contact@jmmultiservices.xyz
 **Access:** Invite only — [REQUEST ACCESS URL or CONTACT]

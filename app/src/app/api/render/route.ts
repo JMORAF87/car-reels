@@ -1,97 +1,128 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bundle } from '@remotion/bundler';
+import { renderRequestSchema } from '@/lib/validators';
 import { renderMedia, selectComposition } from '@remotion/renderer';
-import { createClient as createServerClient } from '@/lib/supabase/server';
 import { createClient as createAdminClient } from '@supabase/supabase-js';
 import path from 'path';
-import { mkdir } from 'fs/promises';
+import { mkdir, stat } from 'fs/promises';
 import { v4 as uuidv4 } from 'uuid';
 import type { MultiCarReelProps } from '@/lib/types';
-import { uploadRenderedVideo } from '@/lib/storage';
+import {
+  uploadRenderedVideo,
+  createSignedImageUrl,
+  createSignedVideoUrl,
+} from '@/lib/storage';
+import { checkRateLimit } from '@/lib/rate-limit';
+import { writeAuditLog } from '@/lib/audit';
+import { requireAuthAndAccess } from '@/lib/access-control';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
 
+function getAdminClient() {
+  const supabaseUrl =
+    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!supabaseUrl || !serviceKey) return null;
+
+  return createAdminClient(supabaseUrl, serviceKey);
+}
+
 export async function POST(req: NextRequest) {
-  // ── 1. Verify auth session ────────────────────────────────────────────────
-  const supabase = await createServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: 'Authentication required.' }, { status: 401 });
-  }
+  let auditUserId: string | null = null;
+  let auditMetadata: Record<string, unknown> = {};
 
-  // ── 2. Check render permission ────────────────────────────────────────────
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceKey  = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  const isLocalDev  = process.env.NODE_ENV === 'development';
+  try {
+    const auth = await requireAuthAndAccess({ requireRender: true });
 
-  // In production, missing config is a hard failure — never fail open.
-  if (!supabaseUrl || !serviceKey) {
-    if (!isLocalDev) {
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
+    auditUserId = auth.user.id;
+
+    const rate = await checkRateLimit(`render:${auth.user.id}`, 3, 15 * 60_000);
+    if (!rate.success) {
+      return NextResponse.json(
+        { error: 'Render limit reached. Please wait before rendering again.' },
+        { status: 429 }
+      );
+    }
+
+    const admin = getAdminClient();
+    if (!admin) {
       return NextResponse.json(
         { error: 'Server configuration error: access control unavailable.' },
         { status: 500 }
       );
     }
-    // Local dev only: bypass user_access check when service key is absent.
-    console.warn('[render] Skipping user_access check — local dev, no service key.');
-  }
 
-  let renderQuota: number | null = null; // null = unlimited
-
-  if (supabaseUrl && serviceKey) {
-    const admin = createAdminClient(supabaseUrl, serviceKey);
-    const { data: access } = await admin
+    const { data: access, error: accessError } = await admin
       .from('user_access')
-      .select('can_render, render_quota')
-      .eq('id', user.id)
+      .select('can_render, render_quota, role, status, plan, expires_at')
+      .eq('id', auth.user.id)
       .single();
 
-    if (!access) {
+    if (accessError || !access) {
       return NextResponse.json(
         { error: 'Access not approved. Contact support to request access.' },
         { status: 403 }
       );
     }
-    if (!access.can_render) {
-      return NextResponse.json(
-        { error: 'Render access not granted for your account. Contact support.' },
-        { status: 403 }
-      );
-    }
+
     if (access.render_quota !== null && access.render_quota <= 0) {
       return NextResponse.json(
         { error: 'Render quota exhausted. Contact support to add more.' },
         { status: 403 }
       );
     }
-    renderQuota = access.render_quota; // preserve for post-render decrement
-  }
 
-  // ── 3. Render ─────────────────────────────────────────────────────────────
-  try {
-    const props = await req.json() as MultiCarReelProps;
+    const parsed = renderRequestSchema.safeParse(await req.json());
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: 'Invalid render request.', details: parsed.error.flatten() },
+        { status: 400 }
+      );
+    }
 
-    const port = process.env.PORT || 3000;
-    const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || `http://localhost:${port}`;
+    const props = parsed.data;
 
-    const inputProps: MultiCarReelProps = {
-      ...props,
-      vehicles: props.vehicles.map((v) => ({
-        ...v,
-        images: v.images.map((url) =>
-          url.startsWith('http') ? url : `${baseUrl}${url}`
-        ),
-      })),
+    if (!props?.vehicles?.length) {
+      return NextResponse.json(
+        { error: 'At least one vehicle is required.' },
+        { status: 400 }
+      );
+    }
+
+    auditMetadata = {
+      vehicleCount: props.vehicles.length,
+      dealership: props.dealership,
+      transitionPackId: props.transitionPackId,
     };
+
+    const signedVehicles = await Promise.all(
+      props.vehicles.map(async (vehicle) => ({
+        ...vehicle,
+        images: await Promise.all(
+          vehicle.images.map((storedPath) => createSignedImageUrl(storedPath, 60 * 60))
+        ),
+      }))
+    );
+
+    const remotionProps = {
+      ...props,
+      theme: {
+        ...props.theme,
+        intensity: props.theme.intensity === 'subtle' ? 'subtle' : 'balanced',
+      },
+      vehicles: signedVehicles,
+    } as unknown as Record<string, unknown>;
 
     const bundleLocation = await bundle({
       entryPoint: path.join(process.cwd(), 'src/remotion/index.ts'),
       webpackOverride: (config) => config,
     });
-
-    // Remotion's API requires Record<string, unknown> — cast needed
-    const remotionProps = inputProps as unknown as Record<string, unknown>;
 
     const composition = await selectComposition({
       serveUrl: bundleLocation,
@@ -100,9 +131,10 @@ export async function POST(req: NextRequest) {
     });
 
     const outputFilename = `reel-${uuidv4()}.mp4`;
-    // Use /tmp on cloud (writable on all platforms), public/output locally
-    const tmpDir = process.env.SUPABASE_URL ? '/tmp' : path.join(process.cwd(), 'public/output');
+    const tmpDir = path.join(process.cwd(), 'tmp');
+
     await mkdir(tmpDir, { recursive: true });
+
     const outputPath = path.join(tmpDir, outputFilename);
 
     await renderMedia({
@@ -111,32 +143,57 @@ export async function POST(req: NextRequest) {
       codec: 'h264',
       outputLocation: outputPath,
       inputProps: remotionProps,
-      // Prevent OOM on Railway's 512 MB limit
       concurrency: 1,
-      x264Preset: 'ultrafast',
-      // Cap x264 threads — auto-detection picks up Railway's shared CPUs (60+)
-      // causing OOM. Insert -threads:v 2 before the output file (always last arg).
-      ffmpegOverride: ({ args }) =>
-        [...args.slice(0, -1), '-threads:v', '2', args[args.length - 1]],
+      x264Preset: 'veryfast',
+      ffmpegOverride: ({ args }) => [
+        ...args.slice(0, -1),
+        '-threads:v',
+        '2',
+        args[args.length - 1],
+      ],
     });
 
-    const url = await uploadRenderedVideo(outputPath, outputFilename);
+    const fileStats = await stat(outputPath);
+    const outputSizeMb = Number((fileStats.size / 1024 / 1024).toFixed(2));
 
-    // ── 4. Decrement quota only after a successful render ──────────────────
-    // TODO: this decrement is not atomic — concurrent renders for the same user
-    // could both pass the quota check and both decrement. Acceptable for now
-    // given low concurrency; fix with a DB function / .rpc() if needed later.
-    if (supabaseUrl && serviceKey && renderQuota !== null) {
-      const admin = createAdminClient(supabaseUrl, serviceKey);
+    const storedVideoPath = await uploadRenderedVideo(outputPath, outputFilename);
+    const signedVideoUrl = await createSignedVideoUrl(storedVideoPath, 60 * 30);
+
+    if (access.render_quota !== null) {
       await admin
         .from('user_access')
-        .update({ render_quota: renderQuota - 1 })
-        .eq('id', user.id);
+        .update({ render_quota: access.render_quota - 1 })
+        .eq('id', auth.user.id);
     }
 
-    return NextResponse.json({ url });
+    await writeAuditLog({
+      userId: auditUserId,
+      action: 'render_video',
+      status: 'success',
+      metadata: {
+        ...auditMetadata,
+        outputFilename,
+        outputSizeMb,
+      },
+    });
+
+    return NextResponse.json({
+      url: signedVideoUrl,
+      path: storedVideoPath,
+    });
   } catch (err) {
-    console.error(err);
+    console.error('[render]', err);
+
+    await writeAuditLog({
+      userId: auditUserId,
+      action: 'render_video',
+      status: 'failure',
+      metadata: {
+        ...auditMetadata,
+        message: err instanceof Error ? err.message : 'Render failed',
+      },
+    });
+
     const message = err instanceof Error ? err.message : 'Render failed';
     return NextResponse.json({ error: message }, { status: 500 });
   }

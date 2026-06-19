@@ -21,8 +21,15 @@ import { getTextOnColor, intensityOpacity } from '../../lib/branding';
 
 export type { MultiCarReelProps };
 
-const { fontFamily: oswald } = loadOswald('normal', { weights: ['600', '700'] });
-const { fontFamily: inter } = loadInter('normal', { weights: ['500', '600', '700'] });
+const { fontFamily: oswald } = loadOswald('normal', {
+  weights: ['600', '700'],
+  subsets: ['latin'],
+});
+
+const { fontFamily: inter } = loadInter('normal', {
+  weights: ['500', '600', '700'],
+  subsets: ['latin'],
+});
 
 const SLIDE_FRAMES = 120; // 4 s per photo
 const CTA_FRAMES   = 100; // ~3.3 s outro
